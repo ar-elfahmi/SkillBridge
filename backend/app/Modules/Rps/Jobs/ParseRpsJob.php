@@ -6,6 +6,7 @@ namespace App\Modules\Rps\Jobs;
 
 use App\Models\RpsDocument;
 use App\Models\RpsPage;
+use App\Modules\Ai\Jobs\ExtractRpsMetadataJob;
 use App\Modules\Rps\Enums\ParseStatus;
 use App\Modules\Rps\Exceptions\InvalidPdfException;
 use App\Modules\Rps\Services\PdfInspector;
@@ -53,7 +54,15 @@ class ParseRpsJob implements ShouldQueue
         $document = RpsDocument::find($this->rpsDocumentId);
 
         // Deleted meanwhile, or already finished by an earlier attempt.
-        if ($document === null || in_array($document->parse_status, [ParseStatus::Parsed, ParseStatus::NeedsOcr], true)) {
+        if ($document === null || $document->parse_status === ParseStatus::NeedsOcr) {
+            return;
+        }
+
+        if ($document->parse_status === ParseStatus::Parsed) {
+            if ($document->detected_metadata === null && $document->error_message === null && ! $document->isMetadataConfirmed()) {
+                ExtractRpsMetadataJob::dispatch($document->id)->afterCommit();
+            }
+
             return;
         }
 
@@ -99,14 +108,18 @@ class ParseRpsJob implements ShouldQueue
             ]);
         });
 
-        // Next step (metadata extraction, T2.5) is dispatched by Modules/Ai once available.
+        if ($document->parse_status === ParseStatus::Parsed) {
+            ExtractRpsMetadataJob::dispatch($document->id)->afterCommit();
+        }
     }
 
     public function failed(?Throwable $exception): void
     {
         $document = RpsDocument::find($this->rpsDocumentId);
 
-        if ($document !== null) {
+        if ($document?->parse_status === ParseStatus::Parsed) {
+            (new ExtractRpsMetadataJob($this->rpsDocumentId))->failed($exception);
+        } elseif ($document !== null) {
             $this->markFailed($document, 'Gagal membaca isi PDF. Coba unggah ulang.');
         }
     }

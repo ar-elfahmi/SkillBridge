@@ -7,10 +7,12 @@ namespace Tests\Feature\Rps;
 use App\Models\RpsDocument;
 use App\Models\RpsPage;
 use App\Models\User;
+use App\Modules\Ai\Jobs\ExtractRpsMetadataJob;
 use App\Modules\Rps\Enums\ParseStatus;
 use App\Modules\Rps\Jobs\ParseRpsJob;
 use App\Modules\Rps\Services\PdfInspector;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
 use Tests\Support\PdfFixture;
 use Tests\TestCase;
@@ -28,6 +30,7 @@ class ParseRpsJobTest extends TestCase
         parent::setUp();
 
         Storage::fake('private');
+        Queue::fake([ExtractRpsMetadataJob::class]);
     }
 
     /**
@@ -56,6 +59,8 @@ class ParseRpsJobTest extends TestCase
         $this->assertSame(2, $document->page_count);
         $this->assertNull($document->error_message);
 
+        Queue::assertPushed(ExtractRpsMetadataJob::class, fn (ExtractRpsMetadataJob $job) => $job->rpsDocumentId === $document->id && $job->afterCommit);
+
         $pages = $document->pages;
         $this->assertSame([1, 2], $pages->pluck('page_number')->all());
         $this->assertStringContainsString('Pemrograman Web', $pages[0]->text);
@@ -75,6 +80,7 @@ class ParseRpsJobTest extends TestCase
 
         $this->assertSame(ParseStatus::NeedsOcr, $document->parse_status);
         $this->assertStringContainsString('hasil scan', (string) $document->error_message);
+        Queue::assertNotPushed(ExtractRpsMetadataJob::class);
         // Pages are still stored so the user/agents can inspect what was found.
         $this->assertSame(2, RpsPage::where('rps_document_id', $document->id)->count());
     }
@@ -97,6 +103,7 @@ class ParseRpsJobTest extends TestCase
 
         $this->assertSame(ParseStatus::Failed, $document->parse_status);
         $this->assertSame('Berkas PDF tidak dapat dibaca. Pastikan berkas tidak rusak atau terkunci.', $document->error_message);
+        Queue::assertNotPushed(ExtractRpsMetadataJob::class);
         $this->assertSame(0, RpsPage::count());
     }
 
@@ -140,7 +147,17 @@ class ParseRpsJobTest extends TestCase
 
         (new ParseRpsJob($id))->handle(app(PdfInspector::class));
 
+        Queue::assertNotPushed(ExtractRpsMetadataJob::class);
         $this->assertSame(0, RpsPage::count());
+    }
+
+    public function test_exhausted_dispatch_retries_preserve_successful_parsing_and_report_metadata_failure(): void
+    {
+        $document = RpsDocument::factory()->create(['parse_status' => ParseStatus::Parsed]);
+        (new ParseRpsJob($document->id))->failed(new \RuntimeException('private queue error'));
+
+        $this->assertSame(ParseStatus::Parsed, $document->fresh()->parse_status);
+        $this->assertSame('Metadata RPS gagal diekstrak. Silakan isi metadata secara manual.', $document->fresh()->error_message);
     }
 
     public function test_failed_hook_sets_safe_status(): void
